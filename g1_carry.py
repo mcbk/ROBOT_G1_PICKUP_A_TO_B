@@ -7,6 +7,7 @@ chương trình chỉ ra lệnh di chuyển và điều khiển hai tay qua rt/a
 Dùng: python3 g1_carry.py <cổng mạng> <chế độ>
   state      chỉ đọc rt/lowstate để kiểm tra mạng (không gửi lệnh)
   arms       chỉ thử tay (robot treo trên khung), không gửi lệnh đi
+  joint      điều khiển từng khớp tay bằng phím, hiện và ghi góc khớp ra CSV
   keyboard   lái bằng bàn phím, g gắp, h đặt
   remote     lái bằng tay cầm, Y gắp, B đặt, SELECT thoát
   auto       tự hành bằng SLAM từ START -> A -> B
@@ -15,7 +16,10 @@ Dùng: python3 g1_carry.py <cổng mạng> <chế độ>
 Mã chưa được chạy trên robot thật. Các góc khớp là giá trị khởi đầu,
 cần tinh chỉnh khi robot đang treo trên khung bảo hộ.
 """
+import csv
 import json
+import math
+import os
 import select
 import struct
 import sys
@@ -207,10 +211,18 @@ class RawKeys:
     def __exit__(self, *exc):
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.old)
 
+    ARROWS = {"\x1b[A": "up", "\x1b[B": "down",
+              "\x1b[C": "right", "\x1b[D": "left"}
+
     def get(self, timeout=0.1):
-        if not select.select([sys.stdin], [], [], timeout)[0]:
+        """Trả về một ký tự thường, hoặc 'up'/'down'/'left'/'right'."""
+        fd = sys.stdin.fileno()
+        if not select.select([fd], [], [], timeout)[0]:
             return None
-        return sys.stdin.read(1).lower()
+        data = os.read(fd, 8).decode(errors="ignore")
+        if data.startswith("\x1b"):
+            return self.ARROWS.get(data[:3])
+        return data[:1].lower() or None
 
     def flush(self):
         termios.tcflush(sys.stdin, termios.TCIFLUSH)
@@ -261,6 +273,127 @@ def run_arms(arms, walk):
             q = {j: round(arms.state.motor_state[j].q, 3) for j in range(15, 29)}
             print("q thực tế:", q)
             kb.flush()
+
+# ---------- Chế độ điều khiển từng khớp ----------
+
+# Tên và giới hạn khớp (rad) theo URDF g1_29dof. Chương trình còn chừa thêm
+# LIMIT_MARGIN ở mỗi đầu để không chạm cữ cơ khí.
+ARM_JOINTS = {
+    15: ("L_shoulder_pitch", -3.0892, 2.6704),
+    16: ("L_shoulder_roll", -1.5882, 2.2515),
+    17: ("L_shoulder_yaw", -2.6180, 2.6180),
+    18: ("L_elbow", -1.0472, 2.0944),
+    19: ("L_wrist_roll", -1.9722, 1.9722),
+    20: ("L_wrist_pitch", -1.6144, 1.6144),
+    21: ("L_wrist_yaw", -1.6144, 1.6144),
+    22: ("R_shoulder_pitch", -3.0892, 2.6704),
+    23: ("R_shoulder_roll", -2.2515, 1.5882),
+    24: ("R_shoulder_yaw", -2.6180, 2.6180),
+    25: ("R_elbow", -1.0472, 2.0944),
+    26: ("R_wrist_roll", -1.9722, 1.9722),
+    27: ("R_wrist_pitch", -1.6144, 1.6144),
+    28: ("R_wrist_yaw", -1.6144, 1.6144),
+}
+LIMIT_MARGIN = 0.10      # rad
+MAX_LEAD = 0.35          # rad: đích không được vượt xa vị trí thực quá mức này
+JOINT_STEPS = {"1": math.radians(1), "2": math.radians(5),
+               "3": math.radians(10)}
+
+JOINT_HELP = """\
+Điều khiển từng khớp tay
+  ←/→ hoặc b/n : chọn khớp trước/sau      ↑/↓ hoặc +/- : tăng/giảm góc
+  1/2/3        : bước 1°/5°/10°           r : đưa khớp đang chọn về góc ban đầu
+  z            : đưa mọi khớp tay về góc ban đầu
+  p            : in góc mọi khớp tay      x : thoát"""
+
+
+def nudge_joint(arms, j, delta):
+    """Đổi góc đích của khớp j thêm delta (rad). Trả về cảnh báo, nếu có."""
+    name, lo, hi = ARM_JOINTS[j]
+    lo, hi = lo + LIMIT_MARGIN, hi - LIMIT_MARGIN
+    actual = arms.state.motor_state[j].q
+    old = arms.goal[j]
+    new = min(hi, max(lo, old + delta))
+    # Khớp không theo kịp (bị cản, chạm vật, quá tải): không đẩy đích ra xa thêm
+    if abs(new - actual) > MAX_LEAD and abs(new - actual) > abs(old - actual):
+        return (f"{name}: góc thực cách đích quá {math.degrees(MAX_LEAD):.0f}°, "
+                "khớp có thể bị cản, không tăng thêm")
+    arms.goal[j] = new
+    if new in (lo, hi):
+        return f"{name}: đã tới giới hạn {math.degrees(new):.1f}°"
+    return None
+
+
+def joint_reading(arms, j):
+    """Góc đích, góc đang lệnh, góc thực (rad), vận tốc, mô-men, nhiệt độ."""
+    s = arms.state.motor_state[j]
+    temp = getattr(s, "temperature", None)
+    if isinstance(temp, (list, tuple)):
+        temp = temp[0] if temp else None
+    return (arms.goal[j], arms.q[j], s.q, s.dq,
+            getattr(s, "tau_est", float("nan")), temp)
+
+
+def print_all_joints(arms):
+    print()
+    for j, (name, _, _) in ARM_JOINTS.items():
+        goal, _, q, dq, tau, _ = joint_reading(arms, j)
+        print(f"  [{j}] {name:<17} thực {math.degrees(q):8.2f}°  "
+              f"đích {math.degrees(goal):8.2f}°  dq {dq:+.2f} rad/s  "
+              f"tau {tau:+.2f} Nm")
+
+
+def run_joint(arms, walk):
+    ids = sorted(ARM_JOINTS)
+    sel, step = 0, JOINT_STEPS["2"]
+    log_path = time.strftime("joint_log_%Y%m%d_%H%M%S.csv")
+    print(JOINT_HELP)
+    print("Ghi dữ liệu vào", os.path.abspath(log_path))
+    with RawKeys() as kb, open(log_path, "w", newline="") as f:
+        log = csv.writer(f)
+        log.writerow(["t_s", "joint", "name", "goal_rad", "cmd_rad",
+                      "q_rad", "q_deg", "dq_rad_s", "tau_nm", "temp_c"])
+        t0 = time.time()
+        while True:
+            k = kb.get(0.1)              # vừa đọc phím vừa làm mới ~10 Hz
+            j = ids[sel]
+            msg = None
+            if k in ("right", "n"):
+                sel = (sel + 1) % len(ids)
+            elif k in ("left", "b"):
+                sel = (sel - 1) % len(ids)
+            elif k in ("up", "+", "=", "w"):
+                msg = nudge_joint(arms, j, +step)
+            elif k in ("down", "-", "_", "s"):
+                msg = nudge_joint(arms, j, -step)
+            elif k in JOINT_STEPS:
+                step = JOINT_STEPS[k]
+            elif k == "r":
+                arms.goal[j] = arms.home[j]
+            elif k == "z":
+                arms.goal.update({i: arms.home[i] for i in ids})
+            elif k == "p":
+                print_all_joints(arms)
+            elif k == "x":
+                print()
+                break
+            if msg:
+                print("\n" + msg)
+
+            j = ids[sel]
+            name = ARM_JOINTS[j][0]
+            goal, cmd, q, dq, tau, temp = joint_reading(arms, j)
+            log.writerow([f"{time.time() - t0:.2f}", j, name,
+                          f"{goal:.4f}", f"{cmd:.4f}", f"{q:.4f}",
+                          f"{math.degrees(q):.2f}", f"{dq:.3f}",
+                          f"{tau:.2f}", temp])
+            t_txt = f" {temp}°C" if temp is not None else ""
+            sys.stdout.write(
+                f"\r[{j}] {name:<17} thực {math.degrees(q):7.1f}° "
+                f"({q:+.3f} rad) | đích {math.degrees(goal):7.1f}° | "
+                f"dq {dq:+.2f} | tau {tau:+.1f}Nm{t_txt} | "
+                f"bước {math.degrees(step):.0f}°   ")
+            sys.stdout.flush()
 
 # ---------- Chế độ 1: bàn phím ----------
 
@@ -416,7 +549,7 @@ def slam_tools(cmd):
 # ============================ MAIN ============================
 
 
-MODES = ("state", "arms", "keyboard", "remote", "auto",
+MODES = ("state", "arms", "joint", "keyboard", "remote", "auto",
          "map-start", "map-save", "where")
 
 
@@ -435,9 +568,9 @@ def main():
     if mode in ("map-start", "map-save", "where"):
         return slam_tools(mode)
 
-    run = {"arms": run_arms, "keyboard": run_keyboard,
+    run = {"arms": run_arms, "joint": run_joint, "keyboard": run_keyboard,
            "remote": run_remote, "auto": run_auto}[mode]
-    walk = NoWalker() if mode == "arms" else Walker()
+    walk = NoWalker() if mode in ("arms", "joint") else Walker()
     arms = Arms()
     arms.start()
     try:
