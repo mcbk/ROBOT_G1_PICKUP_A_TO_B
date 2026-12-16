@@ -188,6 +188,7 @@ class Walker:
         if code != 0:
             print("SetVelocity lỗi, code =", code,
                   "(robot có ở FSM 500/501 không?)")
+        return code
 
     def stop(self):
         self.vel()
@@ -408,7 +409,9 @@ def run_keyboard(arms, walk):
             if k is None:
                 continue
             if k in moves:
-                walk.vel(*moves[k])
+                code = walk.vel(*moves[k])
+                print(f"phím {k}: vx={moves[k][0]} vy={moves[k][1]} "
+                      f"wz={moves[k][2]} -> code {code}")
             elif k == " ":
                 walk.stop()
             elif k in ("g", "h"):
