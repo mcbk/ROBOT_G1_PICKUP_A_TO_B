@@ -55,6 +55,106 @@ Cơ chế bảo vệ:
 - Khi góc thực lệch khỏi đích quá 20°, chương trình không tăng góc thêm theo hướng đó. Lệch như vậy thường do khớp bị cản hoặc chạm vật.
 - Khớp di chuyển tối đa 0,5 rad/s.
 
+## Chạy trên robot thật qua SSH (PC2)
+
+Chạy chương trình trực tiếp trên máy tính phát triển trong robot (PC2, IP `192.168.123.164`), điều khiển qua SSH từ laptop.
+Tên cổng mạng, phiên bản Python và mật khẩu cần kiểm tra trên máy của bạn.
+
+### 1. Kết nối SSH
+
+Lần đầu, nối cáp mạng vào robot và đặt IP laptop là `192.168.123.99/24`:
+
+```bash
+ping 192.168.123.164
+ssh unitree@192.168.123.164      # mật khẩu mặc định thường là 123, xem tài liệu kèm máy
+```
+
+Để robot đi lại không vướng cáp, cho PC2 vào cùng mạng WiFi với laptop (chạy trên PC2):
+
+```bash
+nmcli dev wifi list
+sudo nmcli dev wifi connect "<TÊN_WIFI>" password "<MẬT_KHẨU>"
+ip a     # ghi lại IP WiFi của PC2
+```
+
+Rút cáp rồi SSH qua IP WiFi: `ssh unitree@<IP_WIFI_PC2>`.
+
+### 2. Cài SDK trên PC2 (một lần)
+
+PC2 dùng CPU ARM (aarch64). Chạy trên PC2:
+
+```bash
+python3 --version                                  # cần >= 3.8
+python3 -c "import unitree_sdk2py" && echo "SDK đã có"
+```
+
+Nếu chưa có SDK:
+
+```bash
+git clone https://github.com/unitreerobotics/unitree_sdk2_python.git
+cd unitree_sdk2_python && pip3 install -e .
+```
+
+Nếu pip báo lỗi CycloneDDS, build CycloneDDS nhánh `releases/0.10.x` rồi đặt `CYCLONEDDS_HOME` theo README của SDK.
+
+### 3. Đưa chương trình lên PC2
+
+```bash
+# PC2 có internet:
+git clone https://github.com/mcbk/ROBOT_G1_PICKUP_A_TO_B.git ~/g1_carry
+# PC2 không có internet, chép từ laptop:
+scp g1_carry.py unitree@192.168.123.164:~/g1_carry/
+```
+
+Lần sau chỉ cần `git pull` hoặc `scp` lại.
+
+### 4. Tìm tên cổng mạng nội bộ trên PC2
+
+Chạy trên PC2:
+
+```bash
+ip -br a | grep 192.168.123
+```
+
+Lấy tên cổng mang IP `192.168.123.164`, thường là `eth0`, làm tham số đầu tiên của chương trình. Đừng dùng cổng WiFi.
+
+### 5. Chạy trong tmux
+
+`tmux` giữ chương trình chạy khi SSH bị rớt, nên tay vẫn giữ hộp:
+
+```bash
+sudo apt install -y tmux     # nếu chưa có
+tmux new -s g1
+cd ~/g1_carry
+python3 g1_carry.py eth0 state
+```
+
+- Nếu SSH rớt: SSH lại rồi chạy `tmux attach -t g1` để quay về màn hình cũ.
+- Ở chế độ `keyboard`, mỗi lệnh đi chỉ có hiệu lực 0,6 giây, nên mất phím thì robot tự dừng.
+
+Phím mũi tên và chế độ đọc phím vẫn hoạt động qua SSH. Chạy lần lượt theo bảng **Lộ trình chạy** ở trên, thay `enp3s0` bằng tên cổng trên PC2 (ví dụ `eth0`).
+
+### 6. Lấy file log góc khớp về laptop
+
+Chạy trên laptop:
+
+```bash
+scp "unitree@192.168.123.164:~/g1_carry/joint_log_*.csv" .
+```
+
+### Kiểm tra trước mỗi lần chạy
+
+- Trong app Unitree Explore, tắt `g1_arm_example`. Nếu chạy `auto`, bật `unitree_slam` và `lidar_driver`.
+- Dùng tay cầm đưa robot vào FSM 501, không dùng chế độ chạy (801).
+- Để dừng, dùng Ctrl+C trong cửa sổ SSH.
+
+Lỗi thường gặp:
+
+| Hiện tượng | Nguyên nhân thường gặp |
+|---|---|
+| Không nhận `rt/lowstate` | Sai tên cổng: dùng cổng có IP `192.168.123.164`, không phải cổng WiFi |
+| Tay không cử động | `g1_arm_example` vẫn đang chạy |
+
 ## An toàn
 
 - Luôn có một người cầm tay điều khiển. Chừa trống ít nhất 2 m quanh robot.
