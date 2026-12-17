@@ -38,6 +38,8 @@ Tăng tải dần: hộp rỗng, 0,5 kg, 1 kg, 1,5 kg rồi 2 kg.
 | `1` / `2` / `3` | Bước 1° / 5° / 10° (mặc định 5°) |
 | `r` | Đưa khớp đang chọn về góc lúc bắt đầu |
 | `z` | Đưa mọi khớp tay về góc lúc bắt đầu |
+| `m` | Bật/tắt đối xứng: chỉnh một tay, tay kia chỉnh theo (mặc định bật) |
+| `o` / `c` / `l` | Lưu tư thế hiện tại làm OPEN / CLAMP / LIFT vào `poses.json` |
 | `p` | In góc của tất cả khớp tay |
 | `x` | Thoát (tay về tư thế ban đầu rồi nhả arm_sdk) |
 
@@ -49,6 +51,19 @@ Dòng trạng thái cập nhật khoảng 10 lần mỗi giây, hiện các giá
 - nhiệt độ động cơ.
 
 Dữ liệu cũng được ghi vào file `joint_log_<ngày>_<giờ>.csv` trong thư mục đang chạy.
+
+### Dạy tư thế gắp sát thân
+
+Tay đưa xa ra trước làm trọng tâm dồn về trước và robot mất cân bằng.
+Nên dạy tư thế trên robot thật, khi robot treo trên khung:
+
+1. Chạy `joint`, giữ đối xứng bật, bước 1° hoặc 5°.
+2. **OPEN:** cánh tay gần như thẳng đứng, sát thân, cẳng tay đưa ra trước, hai cẳng tay cách nhau rộng hơn hộp khoảng 10–12 cm. Nhấn `o`.
+3. **CLAMP:** đặt hộp vào giữa, khép vai yaw cho tới khi chạm hộp, rồi khép **thêm khoảng 10°** để tạo lực ép. Nhấn `c`.
+4. **LIFT:** từ CLAMP, nâng vai pitch thêm 5–10°, giữ hộp sát thân. Nhấn `l`.
+5. Thoát bằng `x`, rồi kiểm tra bằng `arms` (phím `o`/`c`/`l`/`g`/`h`).
+
+`poses.json` nằm cạnh `g1_carry.py` và mọi chế độ tự nạp file này khi khởi động. Muốn dùng lại tư thế mặc định trong code thì xóa file đi.
 
 Cơ chế bảo vệ:
 - Góc đích bị giới hạn trong tầm khớp theo URDF, chừa thêm 0,1 rad mỗi đầu.

@@ -6,6 +6,7 @@ chương trình chỉ ra lệnh di chuyển và điều khiển hai tay qua rt/a
 
 Dùng: python3 g1_carry.py <cổng mạng> <chế độ>
   state      chỉ đọc rt/lowstate để kiểm tra mạng (không gửi lệnh)
+  diag       chỉ đọc chế độ đi (FSM) của robot, không gửi lệnh
   arms       chỉ thử tay (robot treo trên khung), không gửi lệnh đi
   joint      điều khiển từng khớp tay bằng phím, hiện và ghi góc khớp ra CSV
   keyboard   lái bằng bàn phím, g gắp, h đặt
@@ -43,7 +44,14 @@ from unitree_sdk2py.utils.crc import CRC
 WAIST = (12, 13, 14)
 L_SHOULDER_YAW, R_SHOULDER_YAW = 17, 24
 WRISTS = (19, 20, 21, 26, 27, 28)
-JOINTS = list(range(12, 29))     # 3 khớp eo + 2 tay (29 DoF)
+JOINTS = list(range(12, 29))     # 3 khớp eo + 2 tay (29 DoF), để hiển thị
+
+# Trên G1 29 DoF, arm_sdk giành quyền cả 3 khớp eo (12-14). Không gửi lệnh
+# giữ eo thì eo mềm và thân trên gục khi bê đồ (đã thấy trên robot thật,
+# 16/12/2026). Vì vậy phải giữ eo ở tư thế lúc bắt đầu chương trình.
+CONTROL_WAIST = True
+WAIST_KP, WAIST_KD = 200.0, 5.0    # đủ cứng để chịu mô-men của hộp 2 kg
+CTRL_JOINTS = (list(WAIST) if CONTROL_WAIST else []) + list(range(15, 29))
 WEIGHT_IDX = 29                  # motor_cmd[29].q: trọng số trộn arm_sdk 0..1
 
 # Nếu khi thử trên khung thấy cẳng tay mở ra thay vì khép vào, đổi thành -1
@@ -59,15 +67,56 @@ def pose(pitch, roll, yaw, elbow):
     return dict(zip(range(15, 29), left + right))
 
 
-# Cho hộp 18 cm. Tính từ kích thước khớp gần đúng, CẦN TINH CHỈNH
-OPEN = pose(-0.30, 0.25, 0.00, 0.20)    # hở khoảng 6 cm mỗi bên
-CLAMP = pose(-0.30, 0.00, 0.28, 0.20)   # ép vào hộp (thử 0.20 đến 0.40)
-LIFT = pose(-0.45, 0.00, 0.28, 0.20)    # nâng khoảng 4 cm
+# Cho hộp 18 cm, giữ sát thân để trọng tâm không dồn ra trước làm robot
+# mất cân bằng (bản đầu dùng pitch -0.30/-0.45 khiến robot chúi về trước).
+# Giá trị gần đúng: tốt nhất dạy tư thế thật bằng chế độ 'joint' (phím o/c/l),
+# tư thế đã dạy lưu trong poses.json và tự ghi đè các giá trị dưới đây.
+OPEN = pose(-0.12, 0.25, 0.00, 0.20)    # hở khoảng 6 cm mỗi bên
+CLAMP = pose(-0.12, 0.00, 0.28, 0.20)   # ép vào hộp (thử 0.20 đến 0.40)
+LIFT = pose(-0.20, 0.00, 0.28, 0.20)    # nâng nhẹ, vẫn sát thân
 
 # Nếu vai yaw tới sát đích (sai lệch nhỏ hơn ngưỡng) nghĩa là không chạm hộp
 CLAMP_MIN_ERR = 0.04            # rad
 
-ARM_SPEED = 0.5                 # rad/s, tốc độ nội suy khớp
+ARM_SPEED = 0.3                 # rad/s, chậm để robot kịp bù thăng bằng
+
+# Thời gian phản hồi khi bấm gắp/đặt. Tay chuyển sang bước tiếp ngay khi tới
+# đích (không còn chờ cố định 2-3 s mỗi bước như bản đầu).
+PICK_WAIT_S = 1.5    # sau khi tay mở: thời gian để người đặt hộp vào tay
+PLACE_WAIT_S = 1.0   # trước khi hạ tay đặt hộp: thời gian để kiểm tra bàn
+SETTLE_S = 0.3       # chờ thêm sau khi tay tới đích cho khớp ổn định
+CLAMP_SETTLE_S = 0.5 # chờ lực ép ổn định trước khi kiểm tra đã kẹp được chưa
+
+POSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "poses.json")
+POSE_NAMES = {"o": "OPEN", "c": "CLAMP", "l": "LIFT"}
+
+
+def load_poses():
+    """Ghi đè OPEN/CLAMP/LIFT bằng tư thế đã dạy trong poses.json."""
+    if not os.path.exists(POSES_FILE):
+        return
+    with open(POSES_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    for name, target in (("OPEN", OPEN), ("CLAMP", CLAMP), ("LIFT", LIFT)):
+        for k, v in data.get(name, {}).items():
+            j = int(k)
+            _, lo, hi = ARM_JOINTS[j]           # chặn trong giới hạn khớp
+            target[j] = min(hi - LIMIT_MARGIN, max(lo + LIMIT_MARGIN, float(v)))
+        if name in data:
+            print(f"Dùng tư thế {name} đã dạy trong {POSES_FILE}")
+
+
+def save_pose(goal, name):
+    data = {}
+    if os.path.exists(POSES_FILE):
+        with open(POSES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    data[name] = {str(j): round(goal[j], 4) for j in range(15, 29)}
+    with open(POSES_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    {"OPEN": OPEN, "CLAMP": CLAMP, "LIFT": LIFT}[name].update(
+        {j: goal[j] for j in range(15, 29)})
 WEIGHT_RAMP_S = 2.0             # thời gian tăng/giảm trọng số arm_sdk
 CTRL_DT = 0.02                  # 50 Hz
 
@@ -101,7 +150,7 @@ class Arms:
 
     def start(self):
         self.wait_state()
-        self.q = {j: self.state.motor_state[j].q for j in JOINTS}
+        self.q = {j: self.state.motor_state[j].q for j in CTRL_JOINTS}
         self.home = dict(self.q)              # tư thế lúc bắt đầu
         self.goal = dict(self.q)              # giữ đúng tư thế hiện tại
         self.target_weight, self.running = 1.0, True
@@ -116,13 +165,13 @@ class Arms:
         while self.running:
             self.weight += max(-w_step, min(w_step,
                                              self.target_weight - self.weight))
-            for j in JOINTS:
+            for j in CTRL_JOINTS:
                 d = self.goal[j] - self.q[j]
                 self.q[j] += max(-q_step, min(q_step, d))
                 m = self.cmd.motor_cmd[j]
                 m.q, m.dq, m.tau = self.q[j], 0.0, 0.0
                 if j in WAIST:
-                    m.kp, m.kd = 120.0, 3.0
+                    m.kp, m.kd = WAIST_KP, WAIST_KD
                 elif j in WRISTS:
                     m.kp, m.kd = 40.0, 1.5
                 else:                             # vai, khuỷu
@@ -132,38 +181,63 @@ class Arms:
             self.pub.Write(self.cmd)
             time.sleep(dt)
 
-    def go(self, target, wait=2.0):
+    def go(self, target, settle=SETTLE_S, timeout=8.0):
+        """Đặt đích mới, chờ lệnh nội suy tới đích rồi chờ thêm settle giây."""
         self.goal.update(target)
-        time.sleep(wait)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if all(abs(self.goal[j] - self.q[j]) < 1e-3 for j in target
+                   if j in self.q):
+                break
+            time.sleep(CTRL_DT)
+        time.sleep(settle)
 
     def pick(self):
-        self.go(OPEN, 3.0)
-        print("Đặt hộp giữa hai cổ tay, đỡ dưới đến khi nâng xong")
-        time.sleep(3)
-        self.go(CLAMP)
-        # khớp vai yaw đi hết tầm nghĩa là không chạm hộp
-        err = [abs(self.goal[j] - self.state.motor_state[j].q)
-               for j in (L_SHOULDER_YAW, R_SHOULDER_YAW)]
+        t0 = time.time()
+        self.go(OPEN, settle=0.0)
+        print(f"Đặt hộp giữa hai cổ tay trong {PICK_WAIT_S:.1f} giây, "
+              "đỡ dưới đến khi nâng xong")
+        time.sleep(PICK_WAIT_S)
+        self.go(CLAMP, settle=CLAMP_SETTLE_S)
+        # Khớp kẹp = các khớp có góc khác nhau giữa OPEN và CLAMP (vai yaw,
+        # vai roll... tùy tư thế đã dạy). Mỗi tay phải có ít nhất một khớp kẹp
+        # bị hộp chặn lại (sai lệch >= CLAMP_MIN_ERR); khớp kẹp tới đích hết
+        # cỡ nghĩa là tay đó không chạm hộp.
+        err = []
+        for arm in (range(15, 22), range(22, 29)):
+            js = [j for j in arm if abs(CLAMP[j] - OPEN[j]) > 0.05] or \
+                 [L_SHOULDER_YAW if arm.start == 15 else R_SHOULDER_YAW]
+            err.append(max(abs(self.goal[j] - self.state.motor_state[j].q)
+                           for j in js))
+        err_txt = (f"trái {err[0]:.3f} rad ({math.degrees(err[0]):.1f}°), "
+                   f"phải {err[1]:.3f} rad ({math.degrees(err[1]):.1f}°)")
         if min(err) < CLAMP_MIN_ERR:
-            print("Chưa kẹp được hộp, mở tay. Sai lệch vai yaw:",
-                  [round(e, 3) for e in err])
+            print("Chưa kẹp được hộp, mở tay. Sai lệch khớp kẹp:", err_txt)
+            print("  Gần 0 = tay khép hết cỡ mà không chạm hộp: "
+                  "dạy lại CLAMP khép sâu hơn (chế độ joint, phím c)")
             self.go(OPEN)
             return False
-        print("Đã kẹp, sai lệch vai yaw:", [round(e, 3) for e in err])
+        print("Đã kẹp, sai lệch khớp kẹp:", err_txt)
+        if min(err) < 0.10:
+            print("  Lực ép có thể yếu (< ~6°): nên dạy CLAMP khép thêm")
         self.go(LIFT)
+        print(f"Gắp xong sau {time.time() - t0:.1f} giây")
         return True
 
     def place(self):
-        print("Cần bàn bên dưới hoặc người đỡ, mở tay sau 3 giây")
-        time.sleep(3)
+        t0 = time.time()
+        print(f"Cần bàn bên dưới hoặc người đỡ, hạ tay sau "
+              f"{PLACE_WAIT_S:.1f} giây")
+        time.sleep(PLACE_WAIT_S)
         self.go(CLAMP)
         self.go(OPEN)
+        print(f"Đặt xong sau {time.time() - t0:.1f} giây")
 
     def release(self):
         """Đưa tay về tư thế ban đầu rồi trả quyền cho bộ điều khiển có sẵn."""
         if not self.running:
             return
-        self.go(self.home, 3.0)
+        self.go(self.home, settle=0.5)
         self.target_weight = 0.0
         # chờ trọng số thật sự về 0 rồi mới ngừng gửi (tối đa 3 lần thời gian giảm)
         t0 = time.time()
@@ -176,11 +250,52 @@ class Arms:
 # ============================ ĐI ============================
 
 
+WALK_FSM = (500, 501)       # đi thường: 500 eo khóa, 501 bản 29 DoF eo 3 bậc
+FSM_NAMES = {0: "Zero torque", 1: "Damping", 3: "Ngồi", 4: "Đứng khóa",
+             500: "Đi thường", 501: "Đi thường (29 DoF)", 702: "Nằm->đứng",
+             706: "Ngồi xổm<->đứng", 801: "Chạy (không dùng)"}
+
+
 class Walker:
     def __init__(self):
         self.c = LocoClient()
         self.c.SetTimeout(5.0)
         self.c.Init()
+
+    def _get(self, api_id):
+        """Đọc một giá trị trạng thái của dịch vụ đi (7001 FSM id,
+        7002 FSM mode, 7003 balance mode). Trả về None nếu lỗi."""
+        code, data = self.c._Call(api_id, "{}")
+        if code != 0:
+            return None
+        try:
+            return json.loads(data).get("data")
+        except (ValueError, AttributeError):
+            return data
+
+    def fsm(self):
+        v = self._get(7001)
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return v
+
+    def describe(self):
+        fsm = self.fsm()
+        name = FSM_NAMES.get(fsm, "không rõ") if fsm is not None else "lỗi đọc"
+        return (f"FSM id={fsm} ({name}) | fsm mode={self._get(7002)} | "
+                f"balance mode={self._get(7003)}")
+
+    def check(self):
+        """In chế độ hiện tại, cảnh báo nếu robot không ở chế độ đi thường."""
+        print("Robot:", self.describe())
+        fsm = self.fsm()
+        if fsm not in WALK_FSM:
+            print(f"!! CẢNH BÁO: robot đang ở FSM {fsm}, không phải chế độ "
+                  f"đi thường {WALK_FSM}. Lệnh đi sẽ không có tác dụng.\n"
+                  "   Dùng tay cầm chuyển robot sang chế độ đi thường "
+                  "(robot đi được bằng cần gạt).")
+        return fsm
 
     def vel(self, vx=0.0, vy=0.0, wz=0.0, duration=0.6):
         # duration ngắn: máy tính mất kết nối thì robot tự ngừng đi
@@ -249,6 +364,28 @@ def run_state():
             print(f"eo+tay q={q} | nút=0x{keys:04x}")
         time.sleep(0.5)
 
+# ---------- Chẩn đoán chế độ đi (không gửi lệnh) ----------
+
+
+def run_diag():
+    walk = Walker()
+    arms_sub = {}
+    sub = ChannelSubscriber("rt/lowstate", LowState_)
+    sub.Init(lambda m: arms_sub.__setitem__("s", m), 10)
+    print("Chỉ đọc chế độ robot, không gửi lệnh. Thử chuyển chế độ bằng tay "
+          "cầm và lái bằng cần gạt để xem FSM thay đổi. Ctrl+C để thoát.")
+    last = None
+    while True:
+        d = walk.describe()
+        s = arms_sub.get("s")
+        waist = ([round(math.degrees(s.motor_state[j].q), 1) for j in WAIST]
+                 if s else "chưa có")
+        line = f"{d} | eo (độ) {waist}"
+        if d != last:
+            print(time.strftime("%H:%M:%S"), line)
+            last = d
+        time.sleep(0.5)
+
 # ---------- Chế độ thử tay (robot treo) ----------
 
 
@@ -305,7 +442,19 @@ JOINT_HELP = """\
   ←/→ hoặc b/n : chọn khớp trước/sau      ↑/↓ hoặc +/- : tăng/giảm góc
   1/2/3        : bước 1°/5°/10°           r : đưa khớp đang chọn về góc ban đầu
   z            : đưa mọi khớp tay về góc ban đầu
+  m            : bật/tắt đối xứng (chỉnh một tay, tay kia chỉnh theo; mặc định bật)
+  o / c / l    : lưu tư thế hiện tại làm OPEN / CLAMP / LIFT (vào poses.json)
   p            : in góc mọi khớp tay      x : thoát"""
+
+# Dấu khi soi gương tay trái <-> tay phải, theo thứ tự khớp trong một tay:
+# vai pitch, vai roll, vai yaw, khuỷu, cổ tay roll, pitch, yaw
+MIRROR_SIGN = (1, -1, -1, 1, -1, 1, -1)
+
+
+def mirror_of(j):
+    """Khớp đối xứng ở tay kia và dấu tương ứng."""
+    k = (j - 15) % 7
+    return (j + 7 if j < 22 else j - 7), MIRROR_SIGN[k]
 
 
 def nudge_joint(arms, j, delta):
@@ -346,7 +495,7 @@ def print_all_joints(arms):
 
 def run_joint(arms, walk):
     ids = sorted(ARM_JOINTS)
-    sel, step = 0, JOINT_STEPS["2"]
+    sel, step, mirror = 0, JOINT_STEPS["2"], True
     log_path = time.strftime("joint_log_%Y%m%d_%H%M%S.csv")
     print(JOINT_HELP)
     print("Ghi dữ liệu vào", os.path.abspath(log_path))
@@ -363,14 +512,26 @@ def run_joint(arms, walk):
                 sel = (sel + 1) % len(ids)
             elif k in ("left", "b"):
                 sel = (sel - 1) % len(ids)
-            elif k in ("up", "+", "=", "w"):
-                msg = nudge_joint(arms, j, +step)
-            elif k in ("down", "-", "_", "s"):
-                msg = nudge_joint(arms, j, -step)
+            elif k in ("up", "+", "=", "w", "down", "-", "_", "s"):
+                d = step if k in ("up", "+", "=", "w") else -step
+                msg = nudge_joint(arms, j, d)
+                if mirror:
+                    mj, sign = mirror_of(j)
+                    msg2 = nudge_joint(arms, mj, sign * d)
+                    msg = "\n".join(m for m in (msg, msg2) if m) or None
             elif k in JOINT_STEPS:
                 step = JOINT_STEPS[k]
+            elif k == "m":
+                mirror = not mirror
+                msg = "Đối xứng: " + ("BẬT" if mirror else "TẮT")
+            elif k in POSE_NAMES:
+                save_pose(arms.goal, POSE_NAMES[k])
+                msg = f"Đã lưu {POSE_NAMES[k]} vào {POSES_FILE}"
             elif k == "r":
                 arms.goal[j] = arms.home[j]
+                if mirror:
+                    mj, _ = mirror_of(j)
+                    arms.goal[mj] = arms.home[mj]
             elif k == "z":
                 arms.goal.update({i: arms.home[i] for i in ids})
             elif k == "p":
@@ -393,7 +554,8 @@ def run_joint(arms, walk):
                 f"\r[{j}] {name:<17} thực {math.degrees(q):7.1f}° "
                 f"({q:+.3f} rad) | đích {math.degrees(goal):7.1f}° | "
                 f"dq {dq:+.2f} | tau {tau:+.1f}Nm{t_txt} | "
-                f"bước {math.degrees(step):.0f}°   ")
+                f"bước {math.degrees(step):.0f}°"
+                f"{' | đối xứng' if mirror else ''}   ")
             sys.stdout.flush()
 
 # ---------- Chế độ 1: bàn phím ----------
@@ -433,7 +595,18 @@ def run_remote(arms, walk):
     # để tổ hợp như L2+B (Damping) không vô tình kích hoạt "đặt".
     print("Y: gắp | B: đặt | SELECT: thoát")
     pressed = 0
+    last_fsm, t_fsm = walk.fsm(), time.time()
     while True:
+        if time.time() - t_fsm > 1.0:        # theo dõi chế độ robot mỗi giây
+            t_fsm = time.time()
+            fsm = walk.fsm()
+            if fsm != last_fsm:
+                print(f"Robot đổi chế độ: FSM {last_fsm} -> {fsm} "
+                      f"({FSM_NAMES.get(fsm, 'không rõ')})")
+                if fsm not in WALK_FSM:
+                    print("!! Không ở chế độ đi thường: cần gạt sẽ không "
+                          "điều khiển robot đi.")
+                last_fsm = fsm
         raw = bytes(arms.state.wireless_remote)
         keys = struct.unpack_from("<H", raw, 2)[0]
         if keys:
@@ -552,7 +725,7 @@ def slam_tools(cmd):
 # ============================ MAIN ============================
 
 
-MODES = ("state", "arms", "joint", "keyboard", "remote", "auto",
+MODES = ("state", "diag", "arms", "joint", "keyboard", "remote", "auto",
          "map-start", "map-save", "where")
 
 
@@ -560,11 +733,12 @@ def main():
     if len(sys.argv) != 3 or sys.argv[2] not in MODES:
         sys.exit("Dùng: g1_carry.py <cổng mạng> " + "|".join(MODES))
     iface, mode = sys.argv[1], sys.argv[2]
+    load_poses()
     ChannelFactoryInitialize(0, iface)
 
-    if mode == "state":
+    if mode in ("state", "diag"):
         try:
-            run_state()
+            run_state() if mode == "state" else run_diag()
         except KeyboardInterrupt:
             pass
         return
@@ -574,8 +748,12 @@ def main():
     run = {"arms": run_arms, "joint": run_joint, "keyboard": run_keyboard,
            "remote": run_remote, "auto": run_auto}[mode]
     walk = NoWalker() if mode in ("arms", "joint") else Walker()
+    if isinstance(walk, Walker):
+        walk.check()                          # chế độ trước khi giành quyền tay
     arms = Arms()
     arms.start()
+    if isinstance(walk, Walker):
+        print("Sau khi arm_sdk giành quyền tay và eo:", walk.describe())
     try:
         run(arms, walk)
     except KeyboardInterrupt:
