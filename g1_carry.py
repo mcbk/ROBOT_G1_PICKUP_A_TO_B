@@ -10,7 +10,8 @@ Dùng: python3 g1_carry.py <cổng mạng> <chế độ>
   arms       chỉ thử tay (robot treo trên khung), không gửi lệnh đi
   joint      điều khiển từng khớp tay bằng phím, hiện và ghi góc khớp ra CSV
   keyboard   lái bằng bàn phím, g gắp, h đặt
-  remote     lái bằng tay cầm, Y gắp, B đặt, SELECT thoát
+  remote     lái bằng tay cầm, Y gắp, B đặt, A đưa tay lên bê, X hạ tay,
+             SELECT thoát
   auto       tự hành bằng SLAM từ START -> A -> B
   map-start | map-save | where   công cụ lập bản đồ SLAM
 
@@ -89,16 +90,36 @@ CLAMP_SETTLE_S = 0.5 # chờ lực ép ổn định trước khi kiểm tra đã
 
 POSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "poses.json")
-POSE_NAMES = {"o": "OPEN", "c": "CLAMP", "l": "LIFT"}
+# Hai tư thế chỉ có khi đã dạy (chế độ joint):
+#   CARRY: đưa tay lên, ngửa bàn tay để bê đồ (nút A / phím u)
+#   DOWN:  hạ tay xuống (nút X / phím j); chưa dạy thì về tư thế lúc bắt đầu
+#   CLEAR: (tùy chọn) tư thế trung gian tay đã rời khỏi đùi. Nếu đã dạy,
+#          tay đi qua CLEAR cả khi lên (A) lẫn khi xuống (X).
+CARRY = {}
+DOWN = {}
+CLEAR = {}
+POSES = {"OPEN": OPEN, "CLAMP": CLAMP, "LIFT": LIFT,
+         "CARRY": CARRY, "DOWN": DOWN, "CLEAR": CLEAR}
+# Phím lưu tư thế trong chế độ joint
+POSE_NAMES = {"o": "OPEN", "c": "CLAMP", "l": "LIFT",
+              "a": "CARRY", "d": "DOWN", "k": "CLEAR"}
+
+# Khi chưa dạy CLEAR, tay đi 2 giai đoạn để bàn tay không quệt vào đùi:
+#   lên:   vai pitch, vai roll, khuỷu tới đích trước (nhấc tay khỏi đùi),
+#          sau đó mới xoay vai yaw và cổ tay (ngửa bàn tay)
+#   xuống: xoay vai yaw và cổ tay về trước khi tay còn ở trên cao,
+#          sau đó mới hạ vai và khuỷu
+PROXIMAL = (15, 16, 18, 22, 23, 25)            # vai pitch, vai roll, khuỷu
+DISTAL = (17, 19, 20, 21, 24, 26, 27, 28)      # vai yaw, 3 khớp cổ tay
 
 
 def load_poses():
-    """Ghi đè OPEN/CLAMP/LIFT bằng tư thế đã dạy trong poses.json."""
+    """Ghi đè các tư thế bằng tư thế đã dạy trong poses.json."""
     if not os.path.exists(POSES_FILE):
         return
     with open(POSES_FILE, encoding="utf-8") as f:
         data = json.load(f)
-    for name, target in (("OPEN", OPEN), ("CLAMP", CLAMP), ("LIFT", LIFT)):
+    for name, target in POSES.items():
         for k, v in data.get(name, {}).items():
             j = int(k)
             _, lo, hi = ARM_JOINTS[j]           # chặn trong giới hạn khớp
@@ -115,8 +136,9 @@ def save_pose(goal, name):
     data[name] = {str(j): round(goal[j], 4) for j in range(15, 29)}
     with open(POSES_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    {"OPEN": OPEN, "CLAMP": CLAMP, "LIFT": LIFT}[name].update(
-        {j: goal[j] for j in range(15, 29)})
+    POSES[name].update({j: goal[j] for j in range(15, 29)})
+
+
 WEIGHT_RAMP_S = 2.0             # thời gian tăng/giảm trọng số arm_sdk
 CTRL_DT = 0.02                  # 50 Hz
 
@@ -233,11 +255,52 @@ class Arms:
         self.go(OPEN)
         print(f"Đặt xong sau {time.time() - t0:.1f} giây")
 
+    def carry(self):
+        """Đưa tay lên tư thế bê đồ (CARRY), ngửa bàn tay như đã dạy."""
+        if not CARRY:
+            print("Chưa dạy tư thế CARRY: chạy chế độ joint, chỉnh tay rồi "
+                  "nhấn phím a để lưu")
+            return False
+        t0 = time.time()
+        print("Đưa tay lên tư thế bê (CARRY)")
+        self.staged(CARRY, first=PROXIMAL)
+        print(f"Tư thế bê xong sau {time.time() - t0:.1f} giây")
+        return True
+
+    def lower(self):
+        """Hạ tay xuống: tư thế DOWN đã dạy, chưa dạy thì về tư thế ban đầu."""
+        t0 = time.time()
+        if DOWN:
+            print("Hạ tay xuống (DOWN)")
+            target = DOWN
+        else:
+            print("Hạ tay về tư thế lúc bắt đầu chương trình "
+                  "(chưa dạy DOWN, phím d trong chế độ joint)")
+            target = {j: self.home[j] for j in range(15, 29)}
+        self.staged(target, first=DISTAL)
+        print(f"Hạ tay xong sau {time.time() - t0:.1f} giây")
+
+    def staged(self, target, first):
+        """Đi tới target mà không quệt bàn tay vào đùi.
+        Đã dạy CLEAR: đi qua CLEAR rồi tới target.
+        Chưa dạy: các khớp trong `first` tới đích trước, các khớp còn lại sau."""
+        if CLEAR:
+            print("  1/2: qua tư thế trung gian CLEAR")
+            self.go(CLEAR, settle=0.0)
+        else:
+            print("  1/2: " + ("nhấc tay khỏi đùi (vai, khuỷu)"
+                               if first is PROXIMAL else
+                               "xoay cổ tay về trước khi hạ"))
+            self.go({j: target[j] for j in first if j in target}, settle=0.0)
+        print("  2/2: vào tư thế đích")
+        self.go(target)
+
     def release(self):
         """Đưa tay về tư thế ban đầu rồi trả quyền cho bộ điều khiển có sẵn."""
         if not self.running:
             return
-        self.go(self.home, settle=0.5)
+        # hạ tay 2 giai đoạn như nút X để bàn tay không quệt vào đùi
+        self.staged(self.home, first=DISTAL)
         self.target_weight = 0.0
         # chờ trọng số thật sự về 0 rồi mới ngừng gửi (tối đa 3 lần thời gian giảm)
         t0 = time.time()
@@ -390,11 +453,16 @@ def run_diag():
 
 
 def run_arms(arms, walk):
-    print("o: OPEN | c: CLAMP | l: LIFT | g: gắp | h: đặt | x: thoát")
+    print("o: OPEN | c: CLAMP | l: LIFT | g: gắp | h: đặt | "
+          "u: đưa tay lên bê | j: hạ tay | x: thoát")
     with RawKeys() as kb:
         while True:
             k = kb.get()
-            if k == "o":
+            if k == "u":
+                arms.carry()
+            elif k == "j":
+                arms.lower()
+            elif k == "o":
                 arms.go(OPEN)
             elif k == "c":
                 arms.go(CLAMP)
@@ -444,6 +512,8 @@ JOINT_HELP = """\
   z            : đưa mọi khớp tay về góc ban đầu
   m            : bật/tắt đối xứng (chỉnh một tay, tay kia chỉnh theo; mặc định bật)
   o / c / l    : lưu tư thế hiện tại làm OPEN / CLAMP / LIFT (vào poses.json)
+  a / d        : lưu làm CARRY (tay lên, ngửa bàn tay - nút A) / DOWN (nút X)
+  k            : lưu làm CLEAR (trung gian, bàn tay đã rời khỏi đùi - tùy chọn)
   p            : in góc mọi khớp tay      x : thoát"""
 
 # Dấu khi soi gương tay trái <-> tay phải, theo thứ tự khớp trong một tay:
@@ -564,7 +634,8 @@ def run_joint(arms, walk):
 def run_keyboard(arms, walk):
     moves = {"w": (0.2, 0, 0), "s": (-0.15, 0, 0), "a": (0, 0.15, 0),
              "d": (0, -0.15, 0), "q": (0, 0, 0.3), "e": (0, 0, -0.3)}
-    print("w/s a/d q/e: đi | space: dừng | g: gắp | h: đặt | x: thoát")
+    print("w/s a/d q/e: đi | space: dừng | g: gắp | h: đặt | "
+          "u: đưa tay lên bê | j: hạ tay | x: thoát")
     with RawKeys() as kb:
         while True:
             k = kb.get()
@@ -576,24 +647,27 @@ def run_keyboard(arms, walk):
                       f"wz={moves[k][2]} -> code {code}")
             elif k == " ":
                 walk.stop()
-            elif k in ("g", "h"):
+            elif k in ("g", "h", "u", "j"):
                 walk.stop()
-                arms.pick() if k == "g" else arms.place()
-                kb.flush()          # bỏ các phím bấm trong lúc gắp/đặt
+                {"g": arms.pick, "h": arms.place,
+                 "u": arms.carry, "j": arms.lower}[k]()
+                kb.flush()          # bỏ các phím bấm trong lúc tay chuyển động
             elif k == "x":
                 break
 
 # ---------- Chế độ 2: tay điều khiển ----------
 
 
-B_BTN, Y_BTN, SELECT = 1 << 9, 1 << 11, 1 << 3
+# Bit trong wireless_remote[2:4]: A=8, B=9, X=10, Y=11, SELECT=3
+A_BTN, B_BTN, X_BTN, Y_BTN = 1 << 8, 1 << 9, 1 << 10, 1 << 11
+SELECT = 1 << 3
 
 
 def run_remote(arms, walk):
     # Đi bằng cần gạt đã có sẵn trên robot, code chỉ thêm nút cho tay.
     # Chỉ xử lý khi thả hết nút và cả lần bấm chỉ có đúng một nút,
     # để tổ hợp như L2+B (Damping) không vô tình kích hoạt "đặt".
-    print("Y: gắp | B: đặt | SELECT: thoát")
+    print("Y: gắp | B: đặt | A: đưa tay lên bê | X: hạ tay | SELECT: thoát")
     pressed = 0
     last_fsm, t_fsm = walk.fsm(), time.time()
     while True:
@@ -616,6 +690,10 @@ def run_remote(arms, walk):
                 arms.pick()
             elif pressed == B_BTN:
                 arms.place()
+            elif pressed == A_BTN:
+                arms.carry()
+            elif pressed == X_BTN:
+                arms.lower()
             elif pressed == SELECT:
                 break
             pressed = 0

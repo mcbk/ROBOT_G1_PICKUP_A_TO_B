@@ -23,7 +23,7 @@ Dùng tay cầm đưa robot vào chế độ đi thường (FSM 501), không dù
 | 2. Thử tay | `python3 g1_carry.py enp3s0 arms` | Robot treo trên khung. Phím `o`/`c`/`l` đưa tay về OPEN/CLAMP/LIFT, `g`/`h` gắp/đặt |
 | 2b. Từng khớp | `python3 g1_carry.py enp3s0 joint` | Robot treo trên khung. Xem mục bên dưới |
 | 3. Bàn phím | `python3 g1_carry.py enp3s0 keyboard` | `w s a d q e` đi, space dừng, `g` gắp, `h` đặt, `x` thoát |
-| 4. Tay cầm | `python3 g1_carry.py enp3s0 remote` | Lái bằng cần gạt, Y gắp, B đặt, SELECT thoát |
+| 4. Tay cầm | `python3 g1_carry.py enp3s0 remote` | Lái bằng cần gạt, Y gắp, B đặt, A đưa tay lên bê, X hạ tay, SELECT thoát |
 | 5. Tự hành | `map-start`, `map-save`, `where`, rồi `auto` | Sửa `TO_A`, `TO_B` trong file bằng tọa độ đo được |
 
 Tăng tải dần: hộp rỗng, 0,5 kg, 1 kg, 1,5 kg rồi 2 kg.
@@ -40,6 +40,7 @@ Tăng tải dần: hộp rỗng, 0,5 kg, 1 kg, 1,5 kg rồi 2 kg.
 | `z` | Đưa mọi khớp tay về góc lúc bắt đầu |
 | `m` | Bật/tắt đối xứng: chỉnh một tay, tay kia chỉnh theo (mặc định bật) |
 | `o` / `c` / `l` | Lưu tư thế hiện tại làm OPEN / CLAMP / LIFT vào `poses.json` |
+| `a` / `d` | Lưu làm CARRY (tay lên, ngửa bàn tay, dùng cho nút A) / DOWN (hạ tay, dùng cho nút X) |
 | `p` | In góc của tất cả khớp tay |
 | `x` | Thoát (tay về tư thế ban đầu rồi nhả arm_sdk) |
 
@@ -64,6 +65,23 @@ Nên dạy tư thế trên robot thật, khi robot treo trên khung:
 5. Thoát bằng `x`, rồi kiểm tra bằng `arms` (phím `o`/`c`/`l`/`g`/`h`).
 
 `poses.json` nằm cạnh `g1_carry.py` và mọi chế độ tự nạp file này khi khởi động. Muốn dùng lại tư thế mặc định trong code thì xóa file đi.
+
+### Tư thế bê (CARRY) và hạ tay (DOWN)
+
+| Lệnh | Tay cầm (`remote`) | Bàn phím (`keyboard`, `arms`) |
+|---|---|---|
+| Đưa tay lên, ngửa bàn tay để bê (CARRY) | A | `u` |
+| Hạ tay xuống (DOWN) | X | `j` |
+
+- Hai tư thế phải được dạy trước trong `joint`. Nhấn `a` để lưu CARRY, `d` để lưu DOWN.
+- Chưa dạy CARRY thì nút A không làm gì và màn hình nhắc cần dạy.
+- Chưa dạy DOWN thì nút X đưa tay về tư thế lúc bắt đầu chương trình.
+- Khi dạy CARRY, ngửa bàn tay bằng cổ tay roll (khớp 19, đối xứng sang 26).
+
+**Tránh quệt bàn tay vào đùi:** tay đi theo hai giai đoạn.
+- **Lên (A):** nâng vai pitch, vai roll và khuỷu trước để bàn tay rời khỏi đùi, sau đó mới xoay vai yaw và cổ tay.
+- **Xuống (X) và khi thoát chương trình:** xoay cổ tay về trước, sau đó mới hạ vai và khuỷu.
+- **Tùy chọn CLEAR:** nếu vẫn vướng, dạy thêm tư thế trung gian (tay đã nhấc khỏi đùi, cổ tay chưa xoay) bằng phím `k` trong `joint`. Khi đã có CLEAR, tay luôn đi qua CLEAR cả khi lên lẫn khi xuống.
 
 Cơ chế bảo vệ:
 - Góc đích bị giới hạn trong tầm khớp theo URDF, chừa thêm 0,1 rad mỗi đầu.
