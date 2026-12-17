@@ -15,8 +15,10 @@ Dùng: python3 g1_carry.py <cổng mạng> <chế độ>
   auto       tự hành bằng SLAM từ START -> A -> B
   map-start | map-save | where   công cụ lập bản đồ SLAM
 
-Mã chưa được chạy trên robot thật. Các góc khớp là giá trị khởi đầu,
-cần tinh chỉnh khi robot đang treo trên khung bảo hộ.
+Các chế độ state, joint, arms đã chạy trên robot thật; việc đi khi chương
+trình giữ eo và chế độ auto chưa được xác nhận. Góc tư thế mặc định chỉ là
+ước tính: nên dạy tư thế trên robot (chế độ joint, lưu vào poses.json).
+Hướng dẫn đầy đủ: README.md.
 """
 import csv
 import json
